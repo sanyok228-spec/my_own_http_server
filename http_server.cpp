@@ -41,6 +41,8 @@
 #include <liburing.h>
 
 
+std::size_t CHUNK_SIZE = 1 << 20;
+
 //структура данных о клиенте
 enum class OpType { ACCEPT, RECV, SEND, FILE_OPEN, FILE_READ, FILE_CLOSE, CLFD_CLOSE};
 
@@ -48,13 +50,19 @@ struct ClientContext {
     int file_fd;
     OpType op;
     int client_fd;
-    char buf[4096];
+    char buf[1 << 20];
     std::size_t file_size;
 
 
     char header[512];
     int send_ph;
     int header_size;
+
+
+    std::size_t file_offset;
+
+    bool resend = false;
+    bool head_was_send = false;
 };
 
 
@@ -118,7 +126,7 @@ void submit_accept (int listen_fd, struct io_uring* ring) { //функция п�
 }
 
 
-//функция получения данных от клиента (recv)
+//функция получения данных от клиента (recv) получаем путь к файлу который нужно отправить клиенту
 void submit_recv (int client_fd, struct io_uring* ring, ClientContext *ctx) {
     
     ctx->op = OpType::RECV;
@@ -132,7 +140,7 @@ void submit_recv (int client_fd, struct io_uring* ring, ClientContext *ctx) {
 }
 
 
-//открываем файл по пути который передал клиент
+//открываем файл по пути который передал клиент (получаем file_fd)
 void submit_open_file (struct io_uring* ring, ClientContext* ctx, std::size_t bytes) {
     ctx->op = OpType::FILE_OPEN;
     //парсим первую строку входных данных от клиента
@@ -142,6 +150,7 @@ void submit_open_file (struct io_uring* ring, ClientContext* ctx, std::size_t by
         // отправить 400/405 и закрыть клиента
 
     }
+
 
     std::string final_path = "www" + std::string(path);
     if (final_path == "www/") final_path = "www/index.html";
@@ -168,17 +177,7 @@ void submit_copy_file_to_buf (struct io_uring* ring, ClientContext* ctx) {
     ctx->file_size = st.st_size;
 
 
-    if (ctx->file_size > sizeof(ctx->buf)) { //если размер файла больше размера буфера
-        fprintf(stderr, "file too big: %zu > %zu\n", ctx->file_size, sizeof(ctx->buf));
-        
-        send_err_404(ctx);
-        
-
-        close(ctx->file_fd);
-        
-        return;
-    }
-
+    if (ctx->file_size > CHUNK_SIZE + ctx->file_offset) ctx->resend = true; //ставим resend = true если размер файла больше размера чанка
 
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
@@ -340,7 +339,7 @@ int main() {
 
 
 
-        case OpType::FILE_OPEN:
+        case OpType::FILE_OPEN: //получили file_fd
 
             if (res < 0) { 
                 
@@ -365,18 +364,25 @@ int main() {
 
 
 
-        case OpType::FILE_READ:
+        case OpType::FILE_READ: //прочитали содержимое файла в ctx->buf
             
             if (res < 0) { perror("Error of reading file"); close(ctx->client_fd); break; }
             if (res == 0) { std::cout << "Client disconnected\n"; close(ctx->client_fd); break; }
 
-            submit_send_header(&ring, ctx.release());
+            ctx->file_offset += res;
+
+            if (!ctx->head_was_send) {
+                submit_send_header(&ring, ctx.release()); //отправка заголовка если он ещё не был отправлен
+
+            } else {
+                submit_send_body(&ring, ctx.release()); //доотправка данных если file_size > CHUNK_SIZE
+            }
 
             break;
 
 
 
-        case OpType::SEND:
+        case OpType::SEND: //отправили данные (заголовок или содержимое файла)
         
             if (res < 0) {
                 fprintf(stderr, "SEND: %s\n", strerror(-res));
@@ -384,7 +390,10 @@ int main() {
                 break;
             }
 
-            if (ctx->send_ph == 0) {
+            if (ctx->send_ph == 1 && ctx->resend) { //если заголовок уже отправили и флаг ctx->resend == true
+                submit_copy_file_to_buf(&ring, ctx.release());
+            } else if (ctx->send_ph == 0) { 
+                ctx->head_was_send = true;
                 submit_send_body(&ring, ctx.release());
             } else if (ctx->send_ph == 1) {
                 submit_close_file(&ring, ctx.release());
@@ -394,7 +403,7 @@ int main() {
 
 
 
-        case OpType::FILE_CLOSE:
+        case OpType::FILE_CLOSE: //если закрыли file_fd
 
             submit_close_clfd(&ring, ctx.release());
 
@@ -402,7 +411,7 @@ int main() {
 
 
 
-        case OpType::CLFD_CLOSE:
+        case OpType::CLFD_CLOSE: //если закрыли client_fd
 
             break;
 
