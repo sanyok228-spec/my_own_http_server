@@ -3,17 +3,27 @@
 #include <sstream>
 #include <string>
 #include <cstring>
-#include<vector>
+#include <vector>
+#include <cmath>
 #include<locale.h>
 #include<fstream>
 #include<utility>
 #include<memory>
+#include<algorithm>
 #include<iterator>
 #include <cctype>
 #include <numeric>
+#include<stack>
+#include<queue>
+#include<unordered_map>
 #include <functional>
 #include<cassert>
+#include<thread>
+#include<mutex>
 #include<stdexcept>
+#include<atomic>
+#include <condition_variable>
+#include<memory_resource>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h> 
@@ -28,13 +38,238 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/epoll.h>
+#include <liburing.h>
+
+
+//структура данных о клиенте
+enum class OpType { ACCEPT, RECV, SEND, FILE_OPEN, FILE_READ, FILE_CLOSE, CLFD_CLOSE};
+
+struct ClientContext {
+    int file_fd;
+    OpType op;
+    int client_fd;
+    char buf[4096];
+    std::size_t file_size;
+
+
+    char header[512];
+    int send_ph;
+    int header_size;
+};
+
+
+
+
+
+//отправка заголовка с ошибкой 404
+void send_err_404 (ClientContext* ctx) {
+    const char* body = "<h>404 Not Found</h1>";
+    std::size_t body_len = strlen(body);
+        
+    int hlen = snprintf(ctx->header, sizeof(ctx->header),
+    "HTTP/1.1 404 Not Found\r\n"
+    "Content-Type: text/html\r\n"
+    "Content-Length: %zu\r\n"
+    "Connection: close\r\n"
+    "\r\n"
+    "%s",
+    body_len, body);
+
+    if (hlen > 0 && static_cast<std::size_t>(hlen) < sizeof(ctx->header)) {
+        write(ctx->client_fd, ctx->header, hlen);
+    }
+
+    close(ctx->client_fd);
+
+    delete ctx;
+}
+
+
+
+
+
+
+
+
+
+
+
+//функция инициализации клиента (получение client_fd)
+void submit_accept (int listen_fd, struct io_uring* ring) { //функция помошник для избежания дублирования кода
+    struct io_uring_sqe* sqe = io_uring_get_sqe(ring); //слот для новой задачи
+    if (!sqe) { //если SQ переполнена (надо выполнить задачи из неё и она освободиться, нотут мы просто печатаем сообщение и выходим из функции)
+        fprintf(stderr, "SQ full!\n");
+        return;
+    }
+
+    //ClientContext который потом прикрепим к задаче
+    std::unique_ptr<ClientContext> ctx = std::make_unique<ClientContext>();
+    ctx->client_fd = -1;
+    ctx->op = OpType::ACCEPT;
+
+    io_uring_prep_accept(sqe, listen_fd, nullptr, nullptr, 0);//помещаем задачу в слот
+    io_uring_sqe_set_data(sqe, ctx.release()); //прикрепляем
+    int ret = io_uring_submit(ring); //отправляем задачу ядру
+    if (ret < 0) {
+        perror("Error of io_uring_submit");
+        exit(0);
+    }
+
+}
+
+
+//функция получения данных от клиента (recv)
+void submit_recv (int client_fd, struct io_uring* ring, ClientContext *ctx) {
+    
+    ctx->op = OpType::RECV;
+    ctx->client_fd = client_fd;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(ring); //слот для задачи
+
+    io_uring_sqe_set_data(sqe, ctx); //прикрепляем
+    io_uring_prep_recv(sqe, client_fd, ctx->buf, sizeof(ctx->buf), 0); //читаем данные клиента в буфер ctx->buf
+    io_uring_submit(ring); //отправляем задачу ядру
+}
+
+
+//открываем файл по пути который передал клиент
+void submit_open_file (struct io_uring* ring, ClientContext* ctx, std::size_t bytes) {
+    ctx->op = OpType::FILE_OPEN;
+    //парсим первую строку входных данных от клиента
+    std::istringstream iss(ctx->buf);
+    char meth[16] = "", path[256] = "";
+    if (!(iss >> meth >> path) || std::string(meth) != "GET") {
+        // отправить 400/405 и закрыть клиента
+
+    }
+
+    std::string final_path = "www" + std::string(path);
+    if (final_path == "www/") final_path = "www/index.html";
+
+    std::fill(std::begin(ctx->buf), std::end(ctx->buf), '\0'); //очищаем буфер (т.к. мы потом собираемся заполнять его новыми данными)
+
+    //отправляем задачу открыть файл по переданному пути
+    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_prep_openat(sqe, AT_FDCWD, final_path.c_str(), O_RDONLY, 0);
+    io_uring_submit(ring);
+
+}
+
+
+//читаем содержимое открытого файла в буфер структуры (чтобы потом отправить клиенту)
+void submit_copy_file_to_buf (struct io_uring* ring, ClientContext* ctx) {
+    ctx->op = OpType::FILE_READ;
+
+    //добавляем в структуру размер открытого файла
+    struct stat st;
+    fstat(ctx->file_fd, &st);
+    ctx->file_size = st.st_size;
+
+
+    if (ctx->file_size > sizeof(ctx->buf)) { //если размер файла больше размера буфера
+        fprintf(stderr, "file too big: %zu > %zu\n", ctx->file_size, sizeof(ctx->buf));
+        
+        send_err_404(ctx);
+        
+
+        close(ctx->file_fd);
+        
+        return;
+    }
+
+
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+
+    if (!sqe) {
+        fprintf(stderr, "submit_copy_file_to_buf: SQ full\n");
+        return;
+    }
+
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_prep_read(sqe, ctx->file_fd, ctx->buf, ctx->file_size, 0);
+    io_uring_submit(ring);
+
+}
+
+
+
+//отправляем заголовок
+void submit_send_header (struct io_uring* ring, ClientContext* ctx) {
+    ctx->op = OpType::SEND;
+    
+    int hlen = snprintf(ctx->header, sizeof(ctx->header),
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/html\r\n"
+    "Content-Length: %ld\r\n"
+    "Connection: close\r\n"
+    "\r\n",
+    ctx->file_size);
+
+    ctx->header_size = hlen;
+    ctx->send_ph = 0;
+
+    struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_prep_send(sqe, ctx->client_fd, ctx->header, ctx->header_size, 0);
+    io_uring_submit(ring);
+
+}
+
+
+//отправить клиенту содержимое файла
+void submit_send_body (struct io_uring* ring, ClientContext* ctx) {
+    ctx->op = OpType::SEND;
+    ctx->send_ph = 1;
+    
+    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_prep_send(sqe, ctx->client_fd, ctx->buf, ctx->file_size, 0);
+    io_uring_submit(ring);
+}
+
+
+//закрываем file_fd
+void submit_close_file (struct io_uring* ring, ClientContext* ctx) {
+    ctx->op = OpType::FILE_CLOSE;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_prep_close(sqe, ctx->file_fd);
+    io_uring_submit(ring);
+}
+
+
+//закрываем client_fd перед удалением структуры и завершением обслуживания одного клиента
+void submit_close_clfd (struct io_uring* ring, ClientContext* ctx) {
+    ctx->op = OpType::CLFD_CLOSE;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_prep_close(sqe, ctx->client_fd);
+    io_uring_submit(ring);
+
+}
+
+
+
+
+
+
+
+
 
 
 
 
 int main() {
 
+    //создаём сокет -> привязываем к localhost:port -> listen
+
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+
     int opt = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
@@ -50,91 +285,135 @@ int main() {
 
     listen(listen_fd, SOMAXCONN);
 
-    std::cout << "HTTP server on http://localhost:8080\n"; //IP:порт для нашего сервера
+    //инициализация io_uring
+    struct io_uring ring{};
+    io_uring_queue_init(4096, &ring, 0);
+
+
+    std::cout << "server is listening on localhost 8080\n";
+
+
+    submit_accept(listen_fd, &ring);
 
 
 
+    //главный цикл
     while (true) {
 
-        int client_fd = accept(listen_fd, nullptr, nullptr);
-        if (client_fd < 0) { perror("accept"); continue; }
+        io_uring_cqe *cqe;
+        int res_wait = io_uring_wait_cqe(&ring, &cqe);
+        if (res_wait < 0) break;
 
-        char buf[4096]; //содержит все данные которые отправил клиент
-        ssize_t n = read(client_fd, buf, sizeof(buf) - 1);
-        if (n <= 0) { close(client_fd); continue; }
-        buf[n] = '\0';   // чтобы работали strstr/sscanf
-        
+        int res = cqe->res;
+        std::unique_ptr<ClientContext> ctx (static_cast<ClientContext*>(io_uring_cqe_get_data(cqe)));
+        io_uring_cqe_seen(&ring, cqe);
 
-        //теперь buf содержит примерно: GET /index.html HTTP/1.1\r\nHost: localhost:8080\r\n\r\n (то что клиент ввел)
-        
-
-        if (strstr(buf, "\r\n\r\n") == nullptr) { // пришла только часть запроса — для простоты закрываем
-            close(client_fd);
-            continue;
-        }
-
-        char method[16], path[256], version[16];
-        if (sscanf(buf, "%15s %255s %15s", method, path, version) != 3) { //парсим первую строку по пробелам и записываем результат парса
-            close(client_fd);
-            continue;
-        }
-        //после этого:
-        //method = "GET" - то есть получить информацию от клиента (браузер сам ее вставил)
-        //path = "/index.html" - путь по которому получаем
-        //version = "HTTP/1.1" - версия протокола http (браузер сам ее вставил)
-
-        std::string filepath = "www" + std::string(path); //www + path (путь к файлу path который находится в директории www)
-        if (filepath == "www/") filepath = "www/index.html";   // "/" → index.html (если path - "/")
+        switch (ctx->op) {
 
 
-        int fd = open(filepath.c_str(), O_RDONLY); //открываем файл по полученному пути
+        case OpType::ACCEPT:
+            if (res < 0) {
+                fprintf(stderr, "accept: %s\n", strerror(-res));
+            } else {
+                printf("new client: fd=%d\n", res);
+                submit_recv(res, &ring, ctx.release());
+            }
+            submit_accept(listen_fd, &ring);
+            break;
 
-        if (fd < 0) {
-            // 404 Not Found
-            //возвращаем сообщение что файл не найден (на сервере не существует такого файла)
-            const char* resp =
-                "HTTP/1.1 404 Not Found\r\n"
-                "Content-Type: text/plain\r\n"
-                "Content-Length: 9\r\n"
-                "Connection: close\r\n"
-                "\r\n"
-                "Not Found";
-            write(client_fd, resp, strlen(resp)); //возвращаем клиенту (браузеру) ошибку 404 (на сервере не существует такого файла)
-        } else {  //файл есть на сервере
-            //читаем размер
-            struct stat st;
-            fstat(fd, &st);
-            std::size_t size = st.st_size;
 
-            // Заголовок ответа
-            char header[512];
-            int hlen = snprintf(header, sizeof(header), //сообщение клиенту (браузеру) что всё прошло как надо (заголовок)
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/html\r\n"
-                "Content-Length: %zu\r\n"
-                "Connection: close\r\n"
-                "\r\n",
-                size);
 
-            write(client_fd, header, hlen);
+        case OpType::RECV:
 
-            // Тело — содержимое файла (то что клиент просит ему отправить)
-            std::vector<char> body(size);
-            ssize_t total = 0;
-            while (total < (ssize_t)size) { //в цикле записываем содержимое файла в тело
-                ssize_t r = read(fd, body.data() + total, size - total);
-                if (r <= 0) break;
-                total += r;
+
+            if (res < 0) {
+                fprintf(stderr, "recv fd=%d: %s\n", ctx->client_fd, strerror(-res));
+                close(ctx->client_fd);
+            } else if (res == 0) {
+                printf("client fd=%d disconnected\n", ctx->client_fd);
+                close(ctx->client_fd);
+            } else {
+                submit_open_file(&ring, ctx.release(), res);
             }
 
-            write(client_fd, body.data(), total); //отправка клиенту (отправка браузеру который покажет содержимое пользователю)
+            break;
 
-            close(fd);
+
+
+        case OpType::FILE_OPEN:
+
+            if (res < 0) { 
+                
+                send_err_404(ctx.release());
+
+                break;
+            }
+
+
+            if (res < 3) {                                     // ← fd=0/1/2 — не файл
+                fprintf(stderr, "FILE_OPEN: suspicious fd=%d\n", res);
+                close(res);
+                close(ctx->client_fd);
+                break;
+            }
+
+            ctx->file_fd = res;
+
+            submit_copy_file_to_buf(&ring, ctx.release());
+
+            break;
+
+
+
+        case OpType::FILE_READ:
+            
+            if (res < 0) { perror("Error of reading file"); close(ctx->client_fd); break; }
+            if (res == 0) { std::cout << "Client disconnected\n"; close(ctx->client_fd); break; }
+
+            submit_send_header(&ring, ctx.release());
+
+            break;
+
+
+
+        case OpType::SEND:
+        
+            if (res < 0) {
+                fprintf(stderr, "SEND: %s\n", strerror(-res));
+                close(ctx->client_fd);   // или через io_uring
+                break;
+            }
+
+            if (ctx->send_ph == 0) {
+                submit_send_body(&ring, ctx.release());
+            } else if (ctx->send_ph == 1) {
+                submit_close_file(&ring, ctx.release());
+            }
+            
+            break;
+
+
+
+        case OpType::FILE_CLOSE:
+
+            submit_close_clfd(&ring, ctx.release());
+
+            break;
+
+
+
+        case OpType::CLFD_CLOSE:
+
+            break;
+
         }
 
-        close(client_fd);
     }
 
+
+
+    io_uring_queue_exit(&ring);
+    close(listen_fd);
 
 
 
