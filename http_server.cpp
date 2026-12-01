@@ -41,17 +41,59 @@
 #include <liburing.h>
 
 
-std::size_t CHUNK_SIZE = 1 << 20;
 
-//структура данных о клиенте
-enum class OpType { ACCEPT, RECV, SEND, FILE_OPEN, FILE_READ, FILE_CLOSE, CLFD_CLOSE};
+//RAII оболочка для client_fd и file_fd
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f) { fd = f; }
+    FdGuard() = default;
 
+    ~FdGuard() {
+        if (fd != -1) close(fd);
+    }
+
+    FdGuard(const FdGuard& fdg) = delete;
+    FdGuard& operator =(const FdGuard& fdg) = delete;
+
+    FdGuard(FdGuard&& fdg) noexcept {
+        if (fd != -1) close(fd);
+        fd = fdg.fd;
+        fdg.fd = -1;
+    }
+
+    FdGuard& operator =(FdGuard&& fdg) noexcept {
+        if (this != &fdg) {
+            if (fd != -1) close(fd);
+            fd = fdg.fd;
+            fdg.fd = -1;
+        }
+        return *this;
+    }
+
+    int get() {
+        return fd;
+    }
+
+};
+
+
+
+
+std::size_t CHUNK_SIZE = 1 << 20; //сколько максимум байт можем прочитать за один раз
+
+//enum типов операций которые мы отправляем ядру
+enum class OpType { ACCEPT, RECV, SEND, FILE_OPEN, FILE_READ };
+
+
+//структура данных которая содержит информацию о конкретном клиенте
 struct ClientContext {
-    int file_fd;
+    FdGuard file_fd;
     OpType op;
-    int client_fd;
+    FdGuard client_fd;
     char buf[1 << 20];
     std::size_t file_size;
+
+    const char* path;
 
 
     char header[512];
@@ -65,6 +107,34 @@ struct ClientContext {
     bool head_was_send = false;
 };
 
+
+
+//определить тип данных в файле по его расширению
+const char* get_content_type(const char* path) {
+    const char* ext = strrchr(path, '.'); // ищем последнюю точку
+    if (!ext) return "application/octet-stream"; // если нет расширения — бинарный файл
+
+    // Приводим к нижнему регистру вручную, чтобы не тянуть <cctype> в каждый кусок кода,
+    // но можно и через tolower, если хочешь.
+    if (strcmp(ext, ".html") == 0 || strcmp(ext, ".htm") == 0)
+        return "text/html";
+    if (strcmp(ext, ".css") == 0)
+        return "text/css";
+    if (strcmp(ext, ".js") == 0)
+        return "application/javascript";
+    if (strcmp(ext, ".json") == 0)
+        return "application/json";
+    if (strcmp(ext, ".png") == 0)
+        return "image/png";
+    if (strcmp(ext, ".jpg") == 0 || strcmp(ext, ".jpeg") == 0)
+        return "image/jpeg";
+    if (strcmp(ext, ".gif") == 0)
+        return "image/gif";
+    if (strcmp(ext, ".svg") == 0)
+        return "image/svg+xml";
+
+    return "application/octet-stream";
+}
 
 
 
@@ -84,10 +154,10 @@ void send_err_404 (ClientContext* ctx) {
     body_len, body);
 
     if (hlen > 0 && static_cast<std::size_t>(hlen) < sizeof(ctx->header)) {
-        write(ctx->client_fd, ctx->header, hlen);
+        write(ctx->client_fd.get(), ctx->header, hlen);
     }
 
-    close(ctx->client_fd);
+    close(ctx->client_fd.get());
 
     delete ctx;
 }
@@ -112,7 +182,7 @@ void submit_accept (int listen_fd, struct io_uring* ring) { //функция п�
 
     //ClientContext который потом прикрепим к задаче
     std::unique_ptr<ClientContext> ctx = std::make_unique<ClientContext>();
-    ctx->client_fd = -1;
+    ctx->client_fd.fd = -1;
     ctx->op = OpType::ACCEPT;
 
     io_uring_prep_accept(sqe, listen_fd, nullptr, nullptr, 0);//помещаем задачу в слот
@@ -130,7 +200,7 @@ void submit_accept (int listen_fd, struct io_uring* ring) { //функция п�
 void submit_recv (int client_fd, struct io_uring* ring, ClientContext *ctx) {
     
     ctx->op = OpType::RECV;
-    ctx->client_fd = client_fd;
+    ctx->client_fd.fd = client_fd;
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring); //слот для задачи
 
@@ -143,6 +213,7 @@ void submit_recv (int client_fd, struct io_uring* ring, ClientContext *ctx) {
 //открываем файл по пути который передал клиент (получаем file_fd)
 void submit_open_file (struct io_uring* ring, ClientContext* ctx, std::size_t bytes) {
     ctx->op = OpType::FILE_OPEN;
+
     //парсим первую строку входных данных от клиента
     std::istringstream iss(ctx->buf);
     char meth[16] = "", path[256] = "";
@@ -154,6 +225,8 @@ void submit_open_file (struct io_uring* ring, ClientContext* ctx, std::size_t by
 
     std::string final_path = "www" + std::string(path);
     if (final_path == "www/") final_path = "www/index.html";
+
+    ctx->path = final_path.c_str();
 
     std::fill(std::begin(ctx->buf), std::end(ctx->buf), '\0'); //очищаем буфер (т.к. мы потом собираемся заполнять его новыми данными)
 
@@ -173,7 +246,7 @@ void submit_copy_file_to_buf (struct io_uring* ring, ClientContext* ctx) {
 
     //добавляем в структуру размер открытого файла
     struct stat st;
-    fstat(ctx->file_fd, &st);
+    fstat(ctx->file_fd.get(), &st);
     ctx->file_size = st.st_size;
 
 
@@ -188,7 +261,7 @@ void submit_copy_file_to_buf (struct io_uring* ring, ClientContext* ctx) {
     }
 
     io_uring_sqe_set_data(sqe, ctx);
-    io_uring_prep_read(sqe, ctx->file_fd, ctx->buf, ctx->file_size, 0);
+    io_uring_prep_read(sqe, ctx->file_fd.get(), ctx->buf, ctx->file_size, 0);
     io_uring_submit(ring);
 
 }
@@ -198,21 +271,23 @@ void submit_copy_file_to_buf (struct io_uring* ring, ClientContext* ctx) {
 //отправляем заголовок
 void submit_send_header (struct io_uring* ring, ClientContext* ctx) {
     ctx->op = OpType::SEND;
+
+    const char* content_type = get_content_type(ctx->path); 
     
     int hlen = snprintf(ctx->header, sizeof(ctx->header),
     "HTTP/1.1 200 OK\r\n"
-    "Content-Type: text/html\r\n"
+    "Content-Type: %s\r\n"
     "Content-Length: %ld\r\n"
     "Connection: close\r\n"
     "\r\n",
-    ctx->file_size);
+    content_type, ctx->file_size);
 
     ctx->header_size = hlen;
     ctx->send_ph = 0;
 
     struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
     io_uring_sqe_set_data(sqe, ctx);
-    io_uring_prep_send(sqe, ctx->client_fd, ctx->header, ctx->header_size, 0);
+    io_uring_prep_send(sqe, ctx->client_fd.get(), ctx->header, ctx->header_size, 0);
     io_uring_submit(ring);
 
 }
@@ -225,35 +300,9 @@ void submit_send_body (struct io_uring* ring, ClientContext* ctx) {
     
     struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
     io_uring_sqe_set_data(sqe, ctx);
-    io_uring_prep_send(sqe, ctx->client_fd, ctx->buf, ctx->file_size, 0);
+    io_uring_prep_send(sqe, ctx->client_fd.get(), ctx->buf, ctx->file_size, 0);
     io_uring_submit(ring);
 }
-
-
-//закрываем file_fd
-void submit_close_file (struct io_uring* ring, ClientContext* ctx) {
-    ctx->op = OpType::FILE_CLOSE;
-
-    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-    io_uring_sqe_set_data(sqe, ctx);
-    io_uring_prep_close(sqe, ctx->file_fd);
-    io_uring_submit(ring);
-}
-
-
-//закрываем client_fd перед удалением структуры и завершением обслуживания одного клиента
-void submit_close_clfd (struct io_uring* ring, ClientContext* ctx) {
-    ctx->op = OpType::CLFD_CLOSE;
-
-    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-    io_uring_sqe_set_data(sqe, ctx);
-    io_uring_prep_close(sqe, ctx->client_fd);
-    io_uring_submit(ring);
-
-}
-
-
-
 
 
 
@@ -326,11 +375,9 @@ int main() {
 
 
             if (res < 0) {
-                fprintf(stderr, "recv fd=%d: %s\n", ctx->client_fd, strerror(-res));
-                close(ctx->client_fd);
+                fprintf(stderr, "recv fd=%d: %s\n", ctx->client_fd.get(), strerror(-res));
             } else if (res == 0) {
-                printf("client fd=%d disconnected\n", ctx->client_fd);
-                close(ctx->client_fd);
+                printf("client fd=%d disconnected\n", ctx->client_fd.get());
             } else {
                 submit_open_file(&ring, ctx.release(), res);
             }
@@ -351,12 +398,10 @@ int main() {
 
             if (res < 3) {                                     // ← fd=0/1/2 — не файл
                 fprintf(stderr, "FILE_OPEN: suspicious fd=%d\n", res);
-                close(res);
-                close(ctx->client_fd);
                 break;
             }
 
-            ctx->file_fd = res;
+            ctx->file_fd.fd = res;
 
             submit_copy_file_to_buf(&ring, ctx.release());
 
@@ -366,8 +411,8 @@ int main() {
 
         case OpType::FILE_READ: //прочитали содержимое файла в ctx->buf
             
-            if (res < 0) { perror("Error of reading file"); close(ctx->client_fd); break; }
-            if (res == 0) { std::cout << "Client disconnected\n"; close(ctx->client_fd); break; }
+            if (res < 0) { perror("Error of reading file"); break; }
+            if (res == 0) { std::cout << "Client disconnected\n"; break; }
 
             ctx->file_offset += res;
 
@@ -386,7 +431,6 @@ int main() {
         
             if (res < 0) {
                 fprintf(stderr, "SEND: %s\n", strerror(-res));
-                close(ctx->client_fd);   // или через io_uring
                 break;
             }
 
@@ -395,23 +439,7 @@ int main() {
             } else if (ctx->send_ph == 0) { 
                 ctx->head_was_send = true;
                 submit_send_body(&ring, ctx.release());
-            } else if (ctx->send_ph == 1) {
-                submit_close_file(&ring, ctx.release());
             }
-            
-            break;
-
-
-
-        case OpType::FILE_CLOSE: //если закрыли file_fd
-
-            submit_close_clfd(&ring, ctx.release());
-
-            break;
-
-
-
-        case OpType::CLFD_CLOSE: //если закрыли client_fd
 
             break;
 
