@@ -105,6 +105,8 @@ struct ClientContext {
 
     bool resend = false;
     bool head_was_send = false;
+
+    std::string request_buffer;
 };
 
 
@@ -215,7 +217,7 @@ void submit_open_file (struct io_uring* ring, ClientContext* ctx, std::size_t by
     ctx->op = OpType::FILE_OPEN;
 
     //парсим первую строку входных данных от клиента
-    std::istringstream iss(ctx->buf);
+    std::istringstream iss(ctx->request_buffer);
     char meth[16] = "", path[256] = "";
     if (!(iss >> meth >> path) || std::string(meth) != "GET") {
         // отправить 400/405 и закрыть клиента
@@ -374,13 +376,18 @@ int main() {
         case OpType::RECV:
 
 
-            if (res < 0) {
+            if (res < 0) { //ошибка
                 fprintf(stderr, "recv fd=%d: %s\n", ctx->client_fd.get(), strerror(-res));
-            } else if (res == 0) {
+            } else if (res == 0) { //EOF (клиент отключился)
                 printf("client fd=%d disconnected\n", ctx->client_fd.get());
-            } else {
-                submit_open_file(&ring, ctx.release(), res);
-            }
+            } else { 
+                ctx->request_buffer += ctx->buf;
+                if (ctx->request_buffer.find("\r\n\r\n") != std::string::npos) {
+                    submit_open_file(&ring, ctx.release(), res);
+                } else {
+                    submit_recv(ctx->client_fd.get(), &ring, ctx.release());
+                }
+            } 
 
             break;
 
@@ -447,7 +454,7 @@ int main() {
 
     }
 
-
+    
 
     io_uring_queue_exit(&ring);
     close(listen_fd);
